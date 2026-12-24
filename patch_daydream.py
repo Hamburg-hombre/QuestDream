@@ -8,7 +8,9 @@ patch_daydream.py - turn Google Daydream apps into Meta Quest 3 builds. One tool
   python patch_daydream.py --original Mekorama_VR.apk --project "C:\\...\\xrtest" --install
   python patch_daydream.py --original Wonderglade.zip --project "C:\\...\\xrtest" --install
 
-Requirements: Python 3.8+,  pip install cryptography pyelftools
+Run it with no arguments for a window:  python patch_daydream.py
+
+Requirements: Python 3.8+,  pip install cryptography pyelftools dnfile
 Keep the "signing" folder next to this script: it holds the key that lets updates install over earlier builds.
 """
 import argparse
@@ -650,6 +652,41 @@ def pack_obb(entries, obb_path):
     return True
 
 
+def patch_arm_model(dll):
+    """Unity apps using Google's GvrArmModel: make the guessed controller position come from the bridge (which hands it over
+    in the accelerometer slot). Returns the patched DLL, or None if this app doesn't fit."""
+    try:
+        import dnfile
+    except ImportError:
+        die("6DoF needs one more Python package:  python -m pip install dnfile")
+    pe = dnfile.dnPE(data=dll)
+    methods = {}
+    for t in pe.net.mdtables.TypeDef:
+        for m in t.MethodList:
+            methods[(str(t.TypeName), str(m.row.Name))] = (m.row_index, m.row.Rva)
+    getter = methods.get(("GvrArmModel", "get_ControllerPositionFromHead"))
+    accel = methods.get(("GvrControllerInput", "get_Accel"))
+    if not getter or not accel:
+        return None
+
+    def body(rva):
+        o = pe.get_offset_from_rva(rva)
+        if dll[o] & 3 == 2:                                   # tiny method header
+            return o, 1 + (dll[o] >> 2), dll[o + 1:o + 1 + (dll[o] >> 2)]
+        size = int.from_bytes(dll[o + 4:o + 8], "little")
+        return o, 12 + size, dll[o + 12:o + 12 + size]
+
+    token = (0x06000000 | accel[0]).to_bytes(4, "little")
+    if any(rva and (b"\x28" + token) in body(rva)[2] for _i, rva in methods.values()):
+        say("      the app reads the accelerometer itself; leaving its controller position alone")
+        return None
+    offset, room, _code = body(getter[1])
+    new = bytes([(6 << 2) | 2, 0x28]) + token + bytes([0x2A])    # call GvrControllerInput.get_Accel(); ret
+    if room < len(new):
+        return None
+    return dll[:offset] + new + dll[offset + len(new):]
+
+
 def run_general(args, build, apk_path, obb_path):
     """any other app that uses Google's libgvr.so: the bridge replaces libgvr.so"""
     with zipfile.ZipFile(build) as z:
@@ -676,6 +713,15 @@ def run_general(args, build, apk_path, obb_path):
             replaced[n] = patch_bools(zin.read(n))
     say("inserting the OpenXR bridge as libgvr.so")
     replaced[ABI_DIR + "libgvr.so"] = set_soname(stand_in, want, "libgvr.so")
+    dll_name = "assets/bin/Data/Managed/Assembly-CSharp.dll"
+    if dll_name in names and not args.no_6dof:
+        patched = patch_arm_model(zin.read(dll_name))
+        if patched:
+            replaced[dll_name] = patched
+            extra["lib6dofflag.so"] = b"tells the bridge to send the controller position"
+            say("      6DoF controller: enabled")
+        else:
+            say("      6DoF controller: not available for this app")
     say("making the app immersive (manifest)")
     replaced["AndroidManifest.xml"] = patch_manifest(zin.read("AndroidManifest.xml"))
     real = set_soname(zin.read(ABI_DIR + "libgvr.so"), "libgvr.so", "libgv0.so")
@@ -723,7 +769,118 @@ def run_general(args, build, apk_path, obb_path):
                "  (wait about 30 seconds)\n  adb logcat -d > log.txt" % pkg)
 
 
+# ======================================================================================= window
+SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "patch_daydream_settings.json")
+
+
+def gui():
+    import json
+    import queue
+    import threading
+    import tkinter as tk
+    from tkinter import filedialog, scrolledtext
+
+    try:
+        with open(SETTINGS) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}
+    root = tk.Tk()
+    root.title("Daydream to Quest patcher")
+    root.columnconfigure(1, weight=1)
+    source, build, obb = tk.StringVar(), tk.StringVar(value=saved.get("build", "")), tk.StringVar()
+    lock = tk.BooleanVar(value=bool(saved.get("locked")))
+    install = tk.BooleanVar(value=False)
+    entries = []
+
+    def row(r, label, var, types):
+        tk.Label(root, text=label, anchor="w").grid(row=r, column=0, sticky="w", padx=6, pady=4)
+        e = tk.Entry(root, textvariable=var, width=70)
+        e.grid(row=r, column=1, sticky="ew", pady=4)
+
+        def browse():
+            p = filedialog.askopenfilename(filetypes=types + [("All files", "*.*")])
+            if p:
+                var.set(os.path.normpath(p))
+
+        b = tk.Button(root, text="Browse...", command=browse)
+        b.grid(row=r, column=2, padx=6)
+        entries.append((e, b))
+        return e, b
+
+    row(0, "Source APK", source, [("APK or zip", "*.apk *.zip")])
+    build_entry, build_button = row(1, "xrtest output APK (app-debug.apk)", build, [("APK", "*.apk")])
+    row(2, "OBB file (optional)", obb, [("OBB", "*.obb")])
+
+    def save():
+        with open(SETTINGS, "w") as f:
+            json.dump({"locked": lock.get(), "build": build.get() if lock.get() else ""}, f)
+
+    def apply_lock():
+        build_entry.config(state="readonly" if lock.get() else "normal")
+        build_button.config(state="disabled" if lock.get() else "normal")
+        save()
+
+    tk.Checkbutton(root, text="Lock", variable=lock, command=apply_lock).grid(row=1, column=3, padx=6)
+    tk.Checkbutton(root, text="Install on the headset after patching", variable=install).grid(row=3, column=1, sticky="w")
+    log = scrolledtext.ScrolledText(root, height=18, state="disabled")
+    log.grid(row=5, column=0, columnspan=4, sticky="nsew", padx=6, pady=6)
+    root.rowconfigure(5, weight=1)
+    lines = queue.Queue()
+
+    def show(text):
+        log.config(state="normal")
+        log.insert("end", text)
+        log.see("end")
+        log.config(state="disabled")
+
+    def poll():
+        while not lines.empty():
+            item = lines.get()
+            if item is None:
+                button.config(state="normal")
+            else:
+                show(item)
+        root.after(100, poll)
+
+    def start():
+        src = source.get().strip()
+        if not os.path.isfile(src) or not os.path.isfile(build.get().strip()):
+            show("Choose the source APK and the xrtest output APK first.\n")
+            return
+        out = os.path.join(os.path.dirname(os.path.abspath(src)), os.path.splitext(os.path.basename(src))[0] + "_vr.apk")
+        cmd = [sys.executable.replace("pythonw.exe", "python.exe"), "-u", os.path.abspath(__file__),
+               "--original", src, "--build", build.get().strip(), "--out", out]
+        if obb.get().strip():
+            cmd += ["--obb", obb.get().strip()]
+        if install.get():
+            cmd.append("--install")
+        if lock.get():
+            save()
+        button.config(state="disabled")
+
+        def work():
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", creationflags=flags)
+            for line in p.stdout:
+                lines.put(line)
+            p.wait()
+            lines.put("\nFinished: %s\n" % out if p.returncode == 0 else "\nFAILED (see above)\n")
+            lines.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    button = tk.Button(root, text="Patch", width=20, command=start)
+    button.grid(row=4, column=1, sticky="w", pady=4)
+    apply_lock()
+    poll()
+    root.mainloop()
+
+
 def main():
+    if len(sys.argv) == 1:
+        gui()
+        return
     ap = argparse.ArgumentParser(description="Patch a Google Daydream app for Meta Quest 3.")
     ap.add_argument("--original", default="Mekorama_VR.apk", help="the ORIGINAL .apk, or a .zip holding the apk and its .obb")
     ap.add_argument("--obb", help="the app's .obb file, if --original is a plain apk")
@@ -732,6 +889,7 @@ def main():
     ap.add_argument("--out", help="output apk")
     ap.add_argument("--key-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "signing"),
                     help="where the signing key is kept (created on first run)")
+    ap.add_argument("--no-6dof", action="store_true", help="keep the app's own guessed controller position")
     ap.add_argument("--keep-obb", action="store_true", help="copy the obb separately instead of packing it into the apk")
     ap.add_argument("--install", action="store_true", help="install on the headset (and copy the obb)")
     args = ap.parse_args()
